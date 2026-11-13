@@ -1,0 +1,359 @@
+#include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <math.h>
+
+// OLED: endereco 0x3C, SDA GPIO 5, SCL GPIO 4
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+
+#define POT_PIN 34
+#define R1 100000.0f
+#define R2 100000.0f
+#define NUM_LEITURAS 20
+#define PINO_PTT 25       // Botao entre GPIO 25 e GND
+#define OLED_ADDR 0x3C
+
+// Em CADA ESP32, coloque aqui o MAC DO OUTRO ESP32.
+// Este MAC foi mantido do codigo enviado.
+uint8_t macDoOutroESP[] = {0xC4, 0x4F, 0x33, 0x0B, 0x2F, 0xC5};
+
+// Pacote unico de estado e telemetria. Nao envia audio simulado.
+struct __attribute__((packed)) PacoteEstado {
+  char tipo;                 // 'S' = estado/status
+  uint8_t ptt;               // 0 = solto, 1 = pressionado
+  float tensaoBateria;
+  int32_t valorADC;
+  uint32_t numeroPacote;
+};
+
+PacoteEstado pacoteEnviar;
+uint32_t contadorPacotes = 0;
+
+// PTT local com debounce por software
+bool estadoPTT = false;
+bool ultimaLeituraPTT = HIGH;
+bool leituraEstavelPTT = HIGH;
+unsigned long ultimaMudancaPTT = 0;
+const unsigned long TEMPO_DEBOUNCE_MS = 35;
+
+// Estado recebido do outro ESP32
+volatile bool estadoPTTRemoto = false;
+volatile unsigned long ultimoPacoteRecebido = 0;
+volatile int rssiRecebido = -100;
+const unsigned long TEMPO_CONEXAO_MS = 3000;
+
+bool oledPronta = false;
+bool espNowPronto = false;
+unsigned long ultimoEnvio = 0;
+const unsigned long INTERVALO_ENVIO_MS = 200;
+
+// Filtro de media movel da bateria
+float leiturasBateria[NUM_LEITURAS];
+float somaLeituras = 0;
+int indiceLeitura = 0;
+bool filtroInicializado = false;
+
+// VU demonstrativo: nao mede audio real (nao ha microfone instalado)
+int nivelVU = 0;
+unsigned long ultimaAtualizacaoVU = 0;
+const unsigned long INTERVALO_VU_MS = 80;
+
+const char DATA_EXIBICAO[] = "13/11/2026";
+
+float lerTensaoBateria() {
+  float tensaoADC = analogReadMilliVolts(POT_PIN) / 1000.0f;
+  float tensao = tensaoADC * ((R1 + R2) / R2);
+
+  if (!filtroInicializado) {
+    for (int i = 0; i < NUM_LEITURAS; i++) leiturasBateria[i] = tensao;
+    somaLeituras = tensao * NUM_LEITURAS;
+    filtroInicializado = true;
+  }
+
+  somaLeituras -= leiturasBateria[indiceLeitura];
+  leiturasBateria[indiceLeitura] = tensao;
+  somaLeituras += tensao;
+  indiceLeitura = (indiceLeitura + 1) % NUM_LEITURAS;
+  return somaLeituras / NUM_LEITURAS;
+}
+
+void verificarBotaoPTT() {
+  bool leituraAtual = digitalRead(PINO_PTT);
+
+  if (leituraAtual != ultimaLeituraPTT) {
+    ultimaMudancaPTT = millis();
+    ultimaLeituraPTT = leituraAtual;
+  }
+
+  if (millis() - ultimaMudancaPTT >= TEMPO_DEBOUNCE_MS &&
+      leituraAtual != leituraEstavelPTT) {
+    leituraEstavelPTT = leituraAtual;
+    estadoPTT = (leituraEstavelPTT == LOW);
+    Serial.println(estadoPTT ? "PTT pressionado: FALANDO" : "PTT solto: aguardando");
+  }
+}
+
+void atualizarVUMeter() {
+  if (!estadoPTT) {
+    nivelVU = 0;
+    return;
+  }
+
+  if (millis() - ultimaAtualizacaoVU >= INTERVALO_VU_MS) {
+    ultimaAtualizacaoVU = millis();
+    float onda = (sin(millis() / 350.0f) + 1.0f) / 2.0f;
+    nivelVU = (int)(onda * 8.0f);
+  }
+}
+
+// So aceita o pacote de estado 'S'. Receber telemetria/conexao nao ativa ESCUTANDO.
+void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+  if (incomingData == nullptr || len != (int)sizeof(PacoteEstado)) return;
+
+  PacoteEstado recebido;
+  memcpy(&recebido, incomingData, sizeof(recebido));
+  if (recebido.tipo != 'S' || recebido.ptt > 1) return;
+
+  estadoPTTRemoto = (recebido.ptt == 1);
+  ultimoPacoteRecebido = millis();
+
+  if (info != nullptr && info->rx_ctrl != nullptr) {
+    rssiRecebido = info->rx_ctrl->rssi;
+  }
+}
+
+bool estaConectado() {
+  unsigned long instante = ultimoPacoteRecebido;
+  return instante != 0 && (millis() - instante <= TEMPO_CONEXAO_MS);
+}
+
+void enviarEstado(float tensao, int valorADC) {
+  pacoteEnviar.tipo = 'S';
+  pacoteEnviar.ptt = estadoPTT ? 1 : 0;
+  pacoteEnviar.tensaoBateria = tensao;
+  pacoteEnviar.valorADC = valorADC;
+  pacoteEnviar.numeroPacote = ++contadorPacotes;
+
+  esp_err_t resultado = esp_now_send(
+    macDoOutroESP,
+    (const uint8_t *)&pacoteEnviar,
+    sizeof(pacoteEnviar)
+  );
+
+  if (resultado != ESP_OK) {
+    Serial.printf("Falha ao solicitar envio ESP-NOW: %d\n", resultado);
+  }
+}
+
+void desenharBateria(float tensao) {
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(79, 2);
+  display.print(tensao, 2);
+  display.print("V");
+  display.drawRect(115, 2, 11, 8, SSD1306_WHITE);
+  display.fillRect(126, 4, 2, 4, SSD1306_WHITE);
+
+  float fracao = (tensao - 3.0f) / 1.2f;
+  if (fracao < 0.0f) fracao = 0.0f;
+  if (fracao > 1.0f) fracao = 1.0f;
+  int largura = (int)(fracao * 7.0f + 0.5f);
+  if (largura > 0) display.fillRect(117, 4, largura, 4, SSD1306_WHITE);
+}
+
+void desenharIconeSinal() {
+  int rssi = rssiRecebido;
+  int barras = 0;
+  if (estaConectado()) {
+    if (rssi >= -50) barras = 4;
+    else if (rssi >= -60) barras = 3;
+    else if (rssi >= -70) barras = 2;
+    else if (rssi >= -80) barras = 1;
+  }
+
+  for (int i = 0; i < 4; i++) {
+    int altura = 3 + i * 2;
+    int x = 2 + i * 3;
+    if (i < barras) display.fillRect(x, 62 - altura, 2, altura, SSD1306_WHITE);
+    else display.drawRect(x, 62 - altura, 2, altura, SSD1306_WHITE);
+  }
+}
+
+void desenharIconeMicrofone() {
+  display.drawRoundRect(46, 51, 6, 8, 2, SSD1306_WHITE);
+  display.drawLine(44, 56, 44, 58, SSD1306_WHITE);
+  display.drawLine(44, 58, 54, 58, SSD1306_WHITE);
+  display.drawLine(49, 58, 49, 61, SSD1306_WHITE);
+  display.drawLine(46, 61, 52, 61, SSD1306_WHITE);
+  display.drawLine(43, 62, 55, 50, SSD1306_WHITE);
+}
+
+void desenharVUMeter() {
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(60, 52);
+  display.print("VU");
+
+  for (int i = 0; i < 8; i++) {
+    int x = 78 + i * 6;
+    int altura = 3 + i * 2;
+    int y = 62 - altura;
+    if (i < nivelVU) display.fillRect(x, y, 5, altura, SSD1306_WHITE);
+    else display.drawRect(x, y, 5, altura, SSD1306_WHITE);
+  }
+}
+
+void desenharTela(float tensao) {
+  if (!oledPronta) return;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(2, 2);
+  display.print(DATA_EXIBICAO);
+  desenharBateria(tensao);
+  display.drawLine(0, 13, 127, 13, SSD1306_WHITE);
+
+  bool conectado = estaConectado();
+  bool remotoFalando = conectado && estadoPTTRemoto;
+
+  const char *statusRadio;
+  int xStatus;
+  if (estadoPTT) {
+    statusRadio = "FALANDO";
+    xStatus = 22;
+  } else if (remotoFalando) {
+    statusRadio = "ESCUTANDO";
+    xStatus = 10;
+  } else {
+    statusRadio = "OFF";
+    xStatus = 46;
+  }
+
+  display.setTextSize(2);
+  display.setCursor(xStatus, 17);
+  display.print(statusRadio);
+
+  display.setTextSize(1);
+  display.setCursor(estadoPTT ? 25 : (remotoFalando ? 22 : 39), 38);
+  if (estadoPTT) display.print("PTT: PRESSIONADO");
+  else if (remotoFalando) display.print("SINAL RECEBIDO");
+  else display.print(conectado ? "CONECTADO" : "CONECTANDO");
+
+  display.drawLine(0, 48, 127, 48, SSD1306_WHITE);
+  desenharIconeSinal();
+  display.setCursor(16, 52);
+  if (conectado) {
+    display.print("S:");
+    display.print(rssiRecebido);
+  } else {
+    display.print("S:--");
+  }
+  desenharIconeMicrofone();
+  desenharVUMeter();
+  display.display();
+}
+
+bool configurarESPNow() {
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Erro ao iniciar ESP-NOW");
+    return false;
+  }
+
+  if (esp_now_register_recv_cb(OnDataRecv) != ESP_OK) {
+    Serial.println("Erro ao registrar callback de recebimento");
+    return false;
+  }
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, macDoOutroESP, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+
+  if (!esp_now_is_peer_exist(macDoOutroESP)) {
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+      Serial.println("Erro ao adicionar o outro ESP32 como peer");
+      return false;
+    }
+  }
+
+  Serial.println("ESP-NOW pronto: troca de estado PTT ativa");
+  Serial.printf("MAC de destino: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                macDoOutroESP[0], macDoOutroESP[1], macDoOutroESP[2],
+                macDoOutroESP[3], macDoOutroESP[4], macDoOutroESP[5]);
+  return true;
+}
+
+void setup() {
+  pinMode(POT_PIN, INPUT);
+  pinMode(PINO_PTT, INPUT_PULLUP);
+  Serial.begin(115200);
+  delay(100);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(POT_PIN, ADC_11db);
+
+  Wire.begin(5, 4);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("Falha ao inicializar OLED no endereco 0x3C");
+  } else {
+    oledPronta = true;
+    display.setRotation(2);
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
+
+  Serial.println("\nESP32 + OLED + BATERIA + ESP-NOW + PTT");
+  Serial.print("MAC local: ");
+  Serial.println(WiFi.macAddress());
+  Serial.println("PTT solto = OFF; PTT local pressionado = FALANDO;");
+  Serial.println("PTT remoto pressionado = ESCUTANDO.");
+
+  if (oledPronta) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(22, 9);
+    display.println("INICIALIZANDO");
+    display.drawLine(8, 25, 119, 25, SSD1306_WHITE);
+    display.setCursor(54, 32);
+    display.println("MAC");
+    display.setCursor(12, 46);
+    display.println(WiFi.macAddress());
+    display.display();
+  }
+  delay(2000);
+
+  espNowPronto = configurarESPNow();
+  if (!espNowPronto) Serial.println("ESP-NOW nao configurado; confira o MAC do outro ESP32.");
+
+  ultimaLeituraPTT = digitalRead(PINO_PTT);
+  leituraEstavelPTT = ultimaLeituraPTT;
+  estadoPTT = (leituraEstavelPTT == LOW);
+}
+
+void loop() {
+  float tensaoBateria = lerTensaoBateria();
+  int valorADC = analogRead(POT_PIN);
+
+  verificarBotaoPTT();
+  atualizarVUMeter();
+
+  if (espNowPronto && millis() - ultimoEnvio >= INTERVALO_ENVIO_MS) {
+    ultimoEnvio = millis();
+    enviarEstado(tensaoBateria, valorADC);
+  }
+
+  Serial.printf("PTT local: %s | PTT remoto: %s | Conexao: %s | RSSI: %d\n",
+                estadoPTT ? "PRESSIONADO" : "SOLTO",
+                estadoPTTRemoto ? "PRESSIONADO" : "SOLTO",
+                estaConectado() ? "CONECTADO" : "CONECTANDO",
+                rssiRecebido);
+
+  desenharTela(tensaoBateria);
+  delay(30);
+}
