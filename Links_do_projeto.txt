@@ -1,0 +1,18 @@
+LINKS DO PROJETO WALKIE-TALKIE ESP32
+
+Conversas do projeto
+
+Conversa 1: https://chatgpt.com/share/6af65295-2088-83e9-8cee-a1707335b16d
+Conversa 2: https://chatgpt.com/share/6af65306-aa98-83e8-b26e-58b3f3631015
+Conversa 3: https://chatgpt.com/share/6af65325-6b60-83e9-9c6f-d55ca8a31767
+Conversa 4: https://chatgpt.com/share/6af65335-2318-83e9-8e56-8104a131fcab
+Conversa 5 (conta da faculdade): https://chatgpt.com/s/t_6b1c92aa7fbc8191863d558cdda50e33
+Conversa 6: https://chatgpt.com/share/6b23166d-cf24-83e9-83cc-e171c3c9e72e
+Conversa 7: https://chatgpt.com/share/6b2316ba-42d0-83ea-8a04-82a17757b832
+Conversa 8: https://chatgpt.com/share/6b2316cf-17fc-83e8-93f6-668dec7bb546
+Conversa 9: https://chatgpt.com/share/6b2316e6-26a8-83e9-b620-7c5b021cdca2
+
+Repositório do projeto
+
+GitHub (repositório informado na devolutiva): https://github.com/otaviosantos-svg/Projeto-walk-talkie
+Código completo do Arduino (962 linhas): https://github.com/otaviosantos-svg/Projeto-walk-talkie/blob/main/CODIGO_PRONTO_DO_ESP_32.ino
